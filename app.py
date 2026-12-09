@@ -1,3 +1,5 @@
+import os
+
 import streamlit as st
 from backend.model_loader import load_supervised_models, load_clustering_model, load_training_data, load_training_vectors
 from backend.logistic_backend import predict_logistic
@@ -5,6 +7,7 @@ from backend.clustering_backend import cluster, find_nearest_profiles
 from backend.svm_backend import predict_svm
 from backend.mlp_backend import predict_mlp
 from backend.text_pipeline import prepare_text
+from backend.llm import chat_about_classification
 
 cluster_mapping = {
     0: "Broadly Midlands (West and East)",
@@ -19,6 +22,70 @@ st.set_page_config(
     page_icon="📜",
     layout="wide"
 )
+
+
+def get_llm_setting(name):
+    """Read LLM settings from environment variables or Streamlit secrets."""
+    value = os.getenv(name)
+    if value:
+        return value
+
+    try:
+        return st.secrets.get(name)
+    except Exception:
+        # A missing local secrets file should not affect normal ML analysis.
+        return None
+
+
+def create_llm_context(passage, model_name, result, linguistic_profile, nearest=None):
+    matched_forms = []
+    for questionnaire_id, forms in linguistic_profile.matched_features.items():
+        for form, count in forms.items():
+            matched_forms.append({
+                "questionnaire_id": str(questionnaire_id),
+                "form": str(form),
+                "count": int(count),
+            })
+
+    max_forms = 100
+    profile_context = {
+        "total_tokens": linguistic_profile.total_tokens,
+        "matched_tokens": linguistic_profile.matched_tokens,
+        "coverage_percent": round(linguistic_profile.coverage, 2),
+        "questionnaire_items_matched": len(linguistic_profile.matched_features),
+        "matched_forms": matched_forms[:max_forms],
+        "matched_forms_truncated": len(matched_forms) > max_forms,
+    }
+
+    nearest_profiles = []
+    if nearest is not None:
+        columns = [
+            column for column in ("manuscript", "filename", "county", "cluster", "similarity")
+            if column in nearest.columns
+        ]
+        nearest_profiles = nearest[columns].to_dict(orient="records")
+
+    if "certainty" in result:
+        score_interpretation = (
+            "certainty values are percentages on a 0–100 scale"
+        )
+    elif "boundary_scores" in result:
+        score_interpretation = (
+            "SVM boundary scores are raw decision scores, not probabilities"
+        )
+    else:
+        score_interpretation = (
+            "the cluster assignment and nearest-profile similarities are not dialect probabilities"
+        )
+
+    return {
+        "passage": passage,
+        "model": model_name,
+        "result": result,
+        "score_interpretation": score_interpretation,
+        "linguistic_profile": profile_context,
+        "nearest_profiles": nearest_profiles,
+    }
 
 supervised_model = load_supervised_models()
 clustering_model = load_clustering_model()
@@ -303,56 +370,27 @@ if st.button("Analyze", type="primary", use_container_width=True):
         with st.spinner("Analysing passage..."):
 
             me_text, linguistic_profile = prepare_text(text)
-
-            # ==========================================
-            # SUPERVISED CLASSIFICATION
-            # ==========================================
+            nearest = None
 
             if model == "Logistic Regression":
-
                 result = predict_logistic(
                     supervised_model,
                     linguistic_profile
                 )
 
-                display_supervised_results(
-                    result,
-                    linguistic_profile,
-                    model
-                )
-
             elif model == "Support Vector Machine (SVM)":
-
                 result = predict_svm(
                     supervised_model,
                     linguistic_profile
                 )
 
-                display_supervised_results(
-                    result,
-                    linguistic_profile,
-                    model
-                )
-
             elif model == "MLP Classifier":
-
                 result = predict_mlp(
                     supervised_model,
                     linguistic_profile
                 )
 
-                display_supervised_results(
-                    result,
-                    linguistic_profile,
-                    model
-                )
-
-            # ==========================================
-            # CLUSTERING
-            # ==========================================
-
             elif model == "Clustering/Similarity Analysis":
-
                 result = cluster(
                     clustering_model,
                     linguistic_profile
@@ -366,9 +404,97 @@ if st.button("Analyze", type="primary", use_container_width=True):
                     n=5
                 )
 
-                display_clustering_results(
+            st.session_state.active_analysis = {
+                "passage": me_text.raw_text,
+                "model": model,
+                "result": result,
+                "linguistic_profile": linguistic_profile,
+                "nearest_profiles": nearest,
+                "llm_context": create_llm_context(
+                    me_text.raw_text,
+                    model,
                     result,
-                    nearest
-                )
+                    linguistic_profile,
+                    nearest,
+                ),
+            }
+            # A new analysis starts a new, session-only chat context.
+            st.session_state.chat_messages = []
+            st.session_state.chat_error = None
 
         st.success("Analysis complete.")
+
+
+active_analysis = st.session_state.get("active_analysis")
+
+if active_analysis:
+    if active_analysis["model"] == "Clustering/Similarity Analysis":
+        display_clustering_results(
+            active_analysis["result"],
+            active_analysis["nearest_profiles"],
+        )
+    else:
+        display_supervised_results(
+            active_analysis["result"],
+            active_analysis["linguistic_profile"],
+            active_analysis["model"],
+        )
+
+    st.divider()
+    st.subheader("💬 Ask about this analysis")
+    st.caption(
+        "The assistant receives the passage and the analysis shown above. "
+        "This chat does not yet retrieve scholarly sources."
+    )
+
+    messages = st.session_state.get("chat_messages", [])
+    for message in messages:
+        if hasattr(st, "chat_message"):
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
+        elif message["role"] == "assistant":
+            st.info(message["content"])
+        else:
+            st.write(f"**You:** {message['content']}")
+
+    if st.session_state.get("chat_error"):
+        st.error(st.session_state.chat_error)
+
+    if hasattr(st, "chat_input") and hasattr(st, "chat_message"):
+        question = st.chat_input("Ask a question about the classification")
+    else:
+        with st.form("classification_chat_form", clear_on_submit=True):
+            question = st.text_input("Ask a question about the classification")
+            submitted = st.form_submit_button("Send")
+        if not submitted:
+            question = None
+
+    if question and question.strip():
+        prior_messages = list(st.session_state.get("chat_messages", []))
+        st.session_state.chat_messages = prior_messages + [{
+            "role": "user",
+            "content": question.strip(),
+        }]
+        st.session_state.chat_error = None
+
+        try:
+            with st.spinner("Preparing an answer..."):
+                answer = chat_about_classification(
+                    question=question.strip(),
+                    passage=active_analysis["passage"],
+                    analysis=active_analysis["llm_context"],
+                    history=prior_messages,
+                    api_key=get_llm_setting("OPENAI_API_KEY"),
+                    model=get_llm_setting("OPENAI_MODEL"),
+                )
+            st.session_state.chat_messages.append({
+                "role": "assistant",
+                "content": answer,
+            })
+        except Exception as exc:
+            st.session_state.chat_error = (
+                f"Could not get an LLM response: {exc}"
+            )
+
+        # Render the updated transcript on the next pass without rerunning ML.
+        st.rerun()
